@@ -82,6 +82,12 @@ pub struct OnnxInput {
     /// Stack the message tensors along a new first dimension. Defaults to true;
     /// false passes the tensor whole, as for a state `[2, 1, 128]`, and needs `max_batch: 1`.
     pub batch: Option<bool>,
+    /// The model output holding this input's next value, e.g. `stateN`. It is answered
+    /// under this input's name, so the answer can go back as the next message.
+    pub state: Option<String>,
+    /// The shape of the zeros a message without this tensor starts from, e.g. `[2, 1, 128]`.
+    /// Needs `state`; defaults to the input's shape when that has no free size.
+    pub zeros: Option<Vec<usize>>,
 }
 
 /// How token vectors are pooled into one.

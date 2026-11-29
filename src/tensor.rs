@@ -49,6 +49,8 @@ enum Source {
         /// The input's dimensions, after the batch one when `batched`; -1 or 0 where any size goes.
         dims: Vec<i64>,
         batched: bool,
+        /// Fed when the message lacks the tensor: the first state.
+        zeros: Option<TensorData>,
     },
     Constant(TensorData),
 }
@@ -56,6 +58,8 @@ enum Source {
 struct Plan {
     feeds: Vec<Feed>,
     answer: Answer,
+    /// Output name to answer key, for outputs that are an input's next state.
+    renames: Vec<(String, String)>,
     max_batch: usize,
     /// One message per call with a tensor passed whole: outputs are answered whole too.
     whole: bool,
@@ -67,6 +71,10 @@ impl Plan {
             Source::Message { tensor, dims, .. } => Some((feed, tensor, dims.as_slice())),
             Source::Constant(_) => None,
         })
+    }
+
+    fn is_state(&self, input: &str) -> bool {
+        self.renames.iter().any(|(_, key)| key == input)
     }
 }
 
@@ -182,6 +190,7 @@ fn plan_for(
 ) -> anyhow::Result<Plan> {
     let named = wanted.iter().all(|(_, input)| input.is_some());
     let mut feeds = Vec::with_capacity(wanted.len());
+    let mut renames = Vec::new();
     for (name, input) in wanted {
         let (name, dtype) = scoring::input_of(model, name.as_deref())?;
         let element = dtype
@@ -193,6 +202,12 @@ fn plan_for(
             .as_ref()
             .map(|i| i.from.clone().unwrap_or_else(|| name.clone()));
         let input = input.unwrap_or_default();
+        if let Some(output) = &input.state {
+            if input.value.is_some() {
+                bail!("`inputs.{name}` is a constant `value`; it cannot have a `state`");
+            }
+            renames.push((output.clone(), name.clone()));
+        }
         let source = if let Some(value) = &input.value {
             let constant = TensorData::from_json_value(value, element)
                 .with_context(|| format!("`inputs.{name}.value`"))?;
@@ -211,6 +226,7 @@ fn plan_for(
             }
             Source::Message {
                 tensor,
+                zeros: zeros_for(&name, &input, element, &shape)?,
                 dims: shape,
                 batched: false,
             }
@@ -221,6 +237,7 @@ fn plan_for(
             scoring::check_batch(&name, *batch, max_batch)?;
             Source::Message {
                 tensor,
+                zeros: zeros_for(&name, &input, element, dims)?,
                 dims: dims.to_vec(),
                 batched: true,
             }
@@ -246,16 +263,33 @@ fn plan_for(
             if whole {
                 bail!("`vector` needs batched inputs; drop `batch: false` or answer `outputs`");
             }
+            if !renames.is_empty() {
+                bail!("a `state` input needs `outputs`; drop `vector`");
+            }
             if let Answer::Vector { output, .. } = &vector {
                 scoring::outputs_of(model, Some(vec![output.clone()]))?;
             }
             vector
         }
-        Err(outputs) => Answer::Outputs(scoring::outputs_of(model, outputs)?),
+        Err(outputs) => {
+            let mut names = scoring::outputs_of(model, outputs)?;
+            for (output, key) in &renames {
+                if !names.contains(output) {
+                    names.extend(scoring::outputs_of(model, Some(vec![output.clone()]))?);
+                }
+                if output != key && names.contains(key) {
+                    bail!(
+                        "`inputs.{key}.state` answers '{output}' as '{key}', which is also an output"
+                    );
+                }
+            }
+            Answer::Outputs(names)
+        }
     };
     let plan = Plan {
         feeds,
         answer,
+        renames,
         max_batch,
         whole,
     };
@@ -268,31 +302,80 @@ fn plan_for(
 /// Picks each message feed's tensor out of `message` and checks its shape.
 fn sample_of(plan: &Plan, message: &CanonicalMessage) -> anyhow::Result<Sample> {
     let tensors = TensorData::all_of_message(message)?;
-    let only_one = plan.message_feeds().count() == 1;
+    let only_one = plan
+        .message_feeds()
+        .filter(|(feed, ..)| !plan.is_state(&feed.input))
+        .count()
+        == 1;
     let mut sample = Vec::with_capacity(tensors.len());
     for (feed, wanted, dims) in plan.message_feeds() {
+        let state = plan.is_state(&feed.input);
         let found = match (tensors.as_slice(), wanted) {
-            ([(None, _)], _) | ([_], None) if only_one => Some(0),
+            ([(None, _)], _) | ([_], None) if only_one && !state => Some(0),
             (_, Some(wanted)) => tensors
                 .iter()
                 .position(|(name, _)| name.as_deref() == Some(wanted.as_str())),
             (_, None) => None,
         };
-        let Some(found) = found else {
-            let names: Vec<&str> = tensors.iter().filter_map(|(n, _)| n.as_deref()).collect();
-            bail!(
-                "ONNX model input '{}' finds no tensor {} in the message; it has {names:?}",
-                feed.input,
-                wanted
-                    .as_deref()
-                    .map_or("without a name".into(), |w| format!("'{w}'"))
-            );
+        let tensor = match (found, &feed.source) {
+            (Some(found), _) => tensors[found].1.clone(),
+            (
+                None,
+                Source::Message {
+                    zeros: Some(zeros), ..
+                },
+            ) => zeros.clone(),
+            (None, _) => {
+                let names: Vec<&str> = tensors.iter().filter_map(|(n, _)| n.as_deref()).collect();
+                let hint = if state {
+                    format!("; give `inputs.{}.zeros` to start from zeros", feed.input)
+                } else {
+                    String::new()
+                };
+                bail!(
+                    "ONNX model input '{}' finds no tensor {} in the message; it has {names:?}{hint}",
+                    feed.input,
+                    wanted
+                        .as_deref()
+                        .map_or("without a name".into(), |w| format!("'{w}'"))
+                );
+            }
         };
-        let tensor = tensors[found].1.clone();
         fits(&feed.input, dims, &tensor)?;
         sample.push(tensor);
     }
     Ok(sample)
+}
+
+/// The first state of a `state` input: `zeros` of the given shape, or of the input's
+/// shape when it is fixed; `None` when the caller has to send it.
+fn zeros_for(
+    name: &str,
+    input: &OnnxInput,
+    dtype: OnnxDtype,
+    dims: &[i64],
+) -> anyhow::Result<Option<TensorData>> {
+    if input.state.is_none() {
+        if input.zeros.is_some() {
+            bail!("`inputs.{name}.zeros` needs `state`");
+        }
+        return Ok(None);
+    }
+    let shape = match &input.zeros {
+        Some(shape) => shape.clone(),
+        None => match dims
+            .iter()
+            .map(|d| usize::try_from(*d).ok().filter(|d| *d > 0))
+            .collect::<Option<Vec<_>>>()
+        {
+            Some(shape) => shape,
+            None => return Ok(None),
+        },
+    };
+    let bytes = vec![0; shape.iter().product::<usize>() * dtype.size()];
+    let zeros = TensorData::new(dtype, shape, bytes)?;
+    fits(name, dims, &zeros).with_context(|| format!("`inputs.{name}.zeros`"))?;
+    Ok(Some(zeros))
 }
 
 fn fits(input: &str, dims: &[i64], tensor: &TensorData) -> anyhow::Result<()> {
@@ -362,7 +445,17 @@ fn run_group(model: &OnnxModel, plan: &Plan, samples: &[&Sample]) -> anyhow::Res
     model.with_session(|session| {
         let outputs = session.run(inputs).map_err(|e| anyhow!("{e}"))?;
         match &plan.answer {
-            Answer::Outputs(names) => scoring::objects_of(&outputs, names, rows, plan.whole),
+            Answer::Outputs(names) => {
+                let mut objects = scoring::objects_of(&outputs, names, rows, plan.whole)?;
+                for fields in objects.iter_mut().filter_map(Value::as_object_mut) {
+                    for (output, key) in &plan.renames {
+                        if let Some(value) = fields.remove(output) {
+                            fields.insert(key.clone(), value);
+                        }
+                    }
+                }
+                Ok(objects)
+            }
             Answer::Vector { output, pooling, normalize } => {
                 let (shape, data) = outputs[output.as_str()]
                     .try_extract_tensor::<f32>()

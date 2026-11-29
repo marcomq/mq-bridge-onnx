@@ -278,7 +278,23 @@ with the middleware's `decode: json` reading messages like
 no state, so streams need no key and stay in order as long as each caller waits
 for its answer. `inputs` must name every model input. Once an input has
 `batch: false`, every output is answered whole, as the model returns it:
-`output` as `[[0.93]]` and `stateN` as `[2, 1, 128]`. A constant for an input
+`output` as `[[0.93]]` and `stateN` as `[2, 1, 128]`.
+
+`state` names the output holding an input's next value, so the caller needn't
+rename it. The answer carries `stateN` as `state` (and includes it even when
+`outputs` leaves it out), so you can send it back with the next chunk swapped
+in. A message without the tensor starts from zeros of shape `zeros`, which
+defaults to the input's shape when that has no free size:
+
+```yaml
+inputs:
+  input: {}
+  state: { batch: false, state: stateN, zeros: [2, 1, 128] }
+  sr: { value: 16000 }
+```
+
+The first message is then just `{"input": [...]}`. A KV cache works the same way:
+give each `past_key_values.*` input its `present.*` output as `state`. A constant for an input
 with a dynamic first dimension also needs `max_batch: 1`. A message with one
 unnamed tensor feeds the only input that takes one, whatever that input's name;
 a named tensor is matched by the input's `from`, which defaults to the input's name.
