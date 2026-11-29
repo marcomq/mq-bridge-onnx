@@ -91,11 +91,6 @@ def save(name, dropped=None, replaced={}, open_dim=False):
 save("model.onnx")
 # Like a model of onnxruntime-genai's builder.
 save("open_dim.onnx", open_dim=True)
-# Takes the mask and positions, but counts padding all the same.
-save(
-    "ignores_mask.onnx",
-    replaced={"mask_sum": [helper.make_node("Identity", ["kv_len"], ["mask_sum"])]},
-)
 # These two lack an input, so they count padding as tokens.
 save(
     "no_mask.onnx",
@@ -131,7 +126,7 @@ def constant(name, value, kind=TensorProto.INT64, shape=()):
     return helper.make_node("Constant", [], [name], value=helper.make_tensor(name, kind, shape, value))
 
 
-# Counts padding only once the cache is in use.
+# Takes the mask and positions, but counts padding once the cache is in use.
 save(
     "ignores_mask_later.onnx",
     replaced={
@@ -144,11 +139,6 @@ save(
             helper.make_node("Where", ["first", "real_sum", "kv_len"], ["mask_sum"]),
         ]
     },
-)
-# Returns the logits of the last token only.
-save(
-    "last_logits.onnx",
-    replaced={"logits": [helper.make_node("Identity", ["onehot_3d"], ["logits"])]},
 )
 # Looks its positions up in a table of 80, and fails past it.
 save(

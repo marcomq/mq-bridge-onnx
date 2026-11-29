@@ -12,6 +12,7 @@ the same name that turns images and arrays into tensors for it. The endpoint's
 | `score` | numeric feature templates | a JSON object of the model's outputs |
 | `tensor` | a tensor per message, from the `onnx` middleware | the model's outputs, or one vector such as an image embedding |
 | `transcribe` | speech as WAV, or audio from the `onnx` middleware | `{"text": ..., "words": [...]}` |
+| `generate` | a prompt, for [simple uses](#limits) of a small language model | `{"content": ..., "stop_type": ..., ...}` |
 
 `score` evaluates a model on one row of numbers per message and returns what
 the model computes for it: a class, probabilities, a value or any other output.
@@ -339,7 +340,12 @@ On an Apple M1 with 4 threads the int8 export transcribes 10 s of speech in
 
 ## Text generation
 
-Task `generate` continues a prompt with a decoder-only language model exported
+Task `generate` is for very simple uses of small language models in a route, such
+as a short answer per message; see its [limits](#limits). For anything more, use
+[mistral.rs](https://github.com/EricLBuehler/mistral.rs) or
+[llama.cpp](https://github.com/ggml-org/llama.cpp).
+
+It continues a prompt with a decoder-only language model exported
 with its KV cache, as [optimum](https://huggingface.co/docs/optimum),
 onnx-community and [onnxruntime-genai](https://github.com/microsoft/onnxruntime-genai)'s
 model builder export them. With [uv](https://docs.astral.sh/uv/) installed, one
@@ -358,33 +364,139 @@ output:
       task: generate
       model: "/models/Qwen2.5-0.5B-Instruct/model.onnx"
       input: "<|im_start|>user\n${payload:question}<|im_end|>\n<|im_start|>assistant\n"
-      max_tokens: 200
+      n_predict: 200
+      slot_save_path: "/var/cache/mqb/kv"  # optional, see Prefix cache
 ```
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `input` | required | template of the prompt, chat markup included |
+| `input` | none | template of the prompt, chat markup included; without it, messages are [requests](#coming-from-llamacpp) |
 | `tokenizer` | `tokenizer.json` next to the model | Hugging Face tokenizer file |
-| `max_tokens` | `256` | most tokens generated per message |
+| `n_predict` | `256` | most tokens generated per message; `-1`: up to the model's context length, which must be known; `0`: only read the prompt |
 | `max_batch` | `8` | most prompts generated together, see [Batches](#batches) |
+| `slot_save_path` | off | folder of the [prefix cache](#prefix-cache) |
+| `cache_prompt` | `true` | whether prompts use `slot_save_path` |
+| `cache_disk` | `1024` | most MiB kept in `slot_save_path` |
 | `threads`, `device` | as above | |
 
 The answer is
 
 ```json
-{"text": "Paris.", "prompt_tokens": 31, "tokens": 3, "finish_reason": "stop"}
+{"content": "Paris.", "stop": true, "stop_type": "eos", "tokens_evaluated": 31, "tokens_cached": 0,
+ "timings": {"cache_n": 0, "prompt_n": 31, "predicted_n": 3}}
 ```
 
-with `finish_reason` `length` when `max_tokens` cut it. Generation stops at the
+with `stop_type` `limit` when `n_predict` or the context length cut it. Of the
+prompt's `tokens_evaluated` tokens, `tokens_cached` came from the prefix cache.
+Generation stops at the
 `eos_token_id`s of `generation_config.json` (else `config.json`, else the
 builder's `genai_config.json`) next to the model or in the folder above. Tokens
 are picked greedily. The task feeds `input_ids`, `attention_mask`,
 `position_ids`, `use_cache_branch` and each `past_key_values.*` input from its
-`present.*` output, as float tensors. The KV cache lives only while a batch is
-generated. On the CPU, models with `GroupQueryAttention` add to it in place
+`present.*` output, as float tensors. Without `slot_save_path`, the KV cache
+lives only while a batch is generated. On the CPU, models with `GroupQueryAttention` add to it in place
 instead of copying it for each token; a test when the model opens checks that
 this keeps its logits. The task needs the cargo feature `generate`, which is on
-by default and adds no dependencies.
+by default and adds only `sha2`, which mq-bridge itself already needs.
+
+### Limits
+
+- **Output:** the likeliest token is always picked. There is no sampling, repeat
+  penalty, stop words, or output constrained to a grammar or JSON schema, so check
+  answers before relying on their format. Small models can also ignore
+  instructions: asked for one of four categories, SmolLM2-135M-Instruct named none
+  of them for any of eight support tickets. Try your model on your own messages.
+- **Interaction:** each answer arrives whole. There is no streaming, cancelling,
+  chat template or tool calling, and no session that keeps a chat in memory: each
+  prompt must hold the whole chat. The [prefix cache](#prefix-cache) only saves
+  reading its beginning again.
+- **Models:** text only, in one ONNX graph that takes `input_ids` and float32 KV
+  caches. Models with float16 caches, recurrent state or a separate embedding
+  graph, such as the onnx-community export of Gemma 4 E2B, do not open. GGUF files
+  are not supported.
+- **Throughput:** a model works on one batch at a time, and no prompt joins a
+  running batch. Prompts are often computed one by one, see [Batches](#batches).
+  Only on the CPU are KV caches updated in place and kept in the prefix cache.
+
+### Coming from llama.cpp
+
+Fields are named as in llama.cpp where they mean the same:
+
+| llama.cpp | Here | Difference |
+| --- | --- | --- |
+| `--model`, `--threads` | `model`, `threads` | an ONNX model; 2 threads by default |
+| `--n-predict` | `n_predict` | 256 by default, not -1 |
+| `--cache-prompt` | `cache_prompt` | needs `slot_save_path`; without it, nothing is kept between messages |
+| `--slot-save-path` | `slot_save_path` | saves and loads by itself, without slots or file names |
+| `--cache-ram` | `cache_disk` | also in MiB, but on disk |
+
+Without `input`, each message is a request like one to `/completion`:
+
+```json
+{"prompt": "The capital of France is", "n_predict": 16, "cache_prompt": true}
+```
+
+`prompt` must be a string. `n_predict` and `cache_prompt` replace the configured
+values. Anything that would silently change the answer fails its own message and
+is named in the error:
+
+- `temperature` must be absent or at most 0, as tokens are always picked greedily;
+  llama.cpp's default is 0.8. `top_k`, `top_p`, `min_p` and `seed` then change
+  nothing and are ignored.
+- `stream: false`, `stop: []`, `return_tokens: false`, `id_slot: -1` and
+  `n_cache_reuse: 0` are accepted, other values of these are not.
+- All other fields fail, unless they are null.
+
+With `input`, messages can be anything, and only the configured values apply.
+
+Answers have the names of `/completion`'s, with these differences: `limit` also
+stands for the end of the context, `predicted_n` does not count the stop token,
+`timings`, which llama.cpp describes for `/v1/chat/completions`, has no times, and
+other fields are missing. There is no `/slots`, `/v1/*`, chat template, streaming,
+sampling or stop words, so this is no drop-in replacement for `llama-server`.
+
+### Prefix cache
+
+With `slot_save_path`, prompts that begin like an earlier one resume from its KV
+cache, also after a restart: a long system prompt, or a chat whose history grows.
+The cache is kept in blocks of 64 prompt tokens, and prompts share
+the blocks of their common beginning. Only whole blocks count, and at least the
+prompt's last two tokens are always computed: int8 kernels can round a single
+token differently, which can change the answer. For the same reason, answers are
+not stored, as their tokens are computed one by one. A chat's next turn computes
+the last answer again and then stores it with the prompt.
+
+To fill the cache ahead, send the common beginning with `n_predict: 0`.
+
+- **Models:** it needs `device: cpu` and a model with `GroupQueryAttention`. A
+  test when the model opens checks on two sample prompts that resuming keeps their
+  logits, but not for every prompt. If it fails, a warning is logged and prompts
+  are computed as without the cache.
+- **Batches:** prompts that use the cache run one at a time. Those with
+  `cache_prompt: false` are batched as before. Blocks are read and written while
+  the model waits.
+- **Size:** each token takes layers × 2 × KV heads × head size × 4 bytes. By that
+  formula, 1,000 tokens take about 25 MB for Qwen2.5-0.5B and about 229 MB for
+  Llama-3.2-3B. Beyond `cache_disk`, the blocks not used for longest are deleted
+  until 90 % of it is left. Processes may share a folder, but each counts only its
+  own new blocks, so the folder can exceed the limit for a while. Whether loading
+  is faster than computing depends on the model and the disk.
+- **Changed models:** blocks belong to the contents of the model file and of all
+  other files next to it except `.onnx` ones, wherever they are, so blocks can be
+  copied to another machine with the same model. All these files are read once
+  when the model opens. Keep external weights next to the model: weights elsewhere
+  are not noticed, so empty the folder when they change. `slot_save_path` must not
+  be the model's own folder; a folder inside it is fine. A new version of this
+  crate or another CPU architecture starts afresh. CPUs of one architecture can
+  still round differently, and the test covers only the one it runs on.
+- **Errors:** damaged blocks are deleted and computed again. If the folder cannot
+  be created or read, the endpoint does not open; later errors are only logged.
+- **Privacy:** prompts may be recoverable from stored blocks. On Unix, new folders
+  and blocks are readable by their owner only; an existing folder keeps its
+  permissions. `tokens_cached` and the response time can reveal whether someone
+  else sent the same beginning, so tenants that do not trust each other need
+  folders of their own. Whoever can write to the folder can change answers: the
+  checksums find damage, not tampering.
 
 ### Importing a model
 
@@ -417,12 +529,14 @@ M1 CPU with 4 threads:
 
 ### Batches
 
-Prompts with the same number of tokens are generated together. Those of other
+Prompts with the same number of tokens and the same `n_predict` are generated
+together, unless they use the [prefix cache](#prefix-cache). Those of other
 lengths are padded on the left to join them only if that keeps the model's
 logits, which is tested on this CPU with sample prompts when the model opens,
-and if the longest prompt plus `max_tokens` fits the model's context length.
+and if the longest prompt plus `n_predict` fits the model's context length.
 Padding changes the answers of many fused or int8-computing exports, so for these
-only prompts of equal length are batched.
+only prompts of equal length are batched, as for the imported Qwen2.5-0.5B and
+SmolLM2 models on an Apple M1. `max_batch` then rarely makes a difference.
 
 Avoid dynamically quantized exports (`model_int8.onnx`, `model_quantized.onnx`):
 they scale a whole batch at once, so even prompts of equal length change each

@@ -38,6 +38,8 @@ mod decode;
 mod embeddings;
 #[cfg(feature = "generate")]
 mod generate;
+#[cfg(feature = "generate")]
+mod prefix_cache;
 #[cfg(feature = "image")]
 mod preprocess;
 mod runtime;
