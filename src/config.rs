@@ -22,15 +22,26 @@ pub struct OnnxConfig {
     /// for transcribe, the model's folder.
     #[schemars(extend("x-mqb-uri" = "filepath"))]
     pub model: String,
-    /// Embeddings: template of the text to embed, e.g. `${payload:body}`.
+    /// Embeddings and generate: template of the text to embed or the prompt, e.g. `${payload:body}`.
+    /// Without it, generate takes messages like requests to llama.cpp's `/completion`.
     pub input: Option<String>,
-    /// Embeddings: path of `tokenizer.json`. Defaults to the one next to the model.
+    /// Embeddings and generate: path of `tokenizer.json`. Defaults to the one next to the model.
     pub tokenizer: Option<String>,
     /// Embeddings: templates of numbers appended to the vector as given; missing = null.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub numbers: Vec<String>,
     /// Embeddings: tokens per text; longer texts are cut. Defaults to 128. Memory grows with its square.
     pub max_len: Option<usize>,
+    /// Generate: most tokens generated per message; -1 for up to the model's context
+    /// length, 0 to only read the prompt. Defaults to 256.
+    pub n_predict: Option<i64>,
+    /// Generate: folder that keeps the KV cache, so that known beginnings of prompts
+    /// are not computed again. Only for CPU models with GroupQueryAttention.
+    pub slot_save_path: Option<String>,
+    /// Generate: whether prompts use `slot_save_path`. Defaults to true.
+    pub cache_prompt: Option<bool>,
+    /// Generate: most MiB kept in `slot_save_path`. Defaults to 1024.
+    pub cache_disk: Option<u64>,
     /// Embeddings and tensor `vector`: how token vectors become one vector. Defaults to mean.
     pub pooling: Option<OnnxPooling>,
     /// Embeddings and tensor `vector`: scale each vector to length 1, before `numbers` are appended. Defaults to true.
@@ -47,7 +58,7 @@ pub struct OnnxConfig {
     pub inputs: BTreeMap<String, OnnxInput>,
     /// Tensor: answer with this output as one flat vector instead of an object of outputs.
     pub vector: Option<String>,
-    /// Messages per inference call. Defaults to 32 for embeddings and tensor, 256 for score.
+    /// Messages per inference call. Defaults to 32 for embeddings and tensor, 256 for score, 8 for generate.
     pub max_batch: Option<usize>,
     /// CPU threads of one inference call. Defaults to 2.
     pub threads: Option<usize>,
@@ -68,6 +79,9 @@ pub enum OnnxTask {
     Tensor,
     /// Speech, as WAV or decoded by the `onnx` middleware, to text with Parakeet TDT. Feature `asr`.
     Transcribe,
+    /// A prompt to its continuation by a decoder-only language model exported with
+    /// its KV cache. Feature `generate`.
+    Generate,
 }
 
 /// Where a model input of task `tensor` comes from: a tensor of the message, or a constant.
@@ -82,6 +96,12 @@ pub struct OnnxInput {
     /// Stack the message tensors along a new first dimension. Defaults to true;
     /// false passes the tensor whole, as for a state `[2, 1, 128]`, and needs `max_batch: 1`.
     pub batch: Option<bool>,
+    /// The model output holding this input's next value, e.g. `stateN`. It is answered
+    /// under this input's `from`, or its name, so the answer can go back as the next message.
+    pub state: Option<String>,
+    /// The shape of the zeros a message without this tensor starts from, e.g. `[2, 1, 128]`.
+    /// Needs `state`; defaults to the input's shape when that has no free size.
+    pub zeros: Option<Vec<usize>>,
 }
 
 /// How token vectors are pooled into one.
@@ -145,6 +165,21 @@ pub(crate) struct TensorConfig {
     pub device: OnnxDevice,
 }
 
+#[cfg_attr(not(feature = "generate"), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub(crate) struct GenerateConfig {
+    pub model: String,
+    pub tokenizer: Option<String>,
+    pub input: Option<String>,
+    pub n_predict: Option<i64>,
+    pub slot_save_path: Option<String>,
+    pub cache_prompt: Option<bool>,
+    pub cache_disk: Option<u64>,
+    pub max_batch: Option<usize>,
+    pub threads: Option<usize>,
+    pub device: OnnxDevice,
+}
+
 #[cfg_attr(not(feature = "asr"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub(crate) struct TranscribeConfig {
@@ -158,6 +193,8 @@ pub(crate) enum TaskConfig {
     Tensor(TensorConfig),
     #[cfg_attr(not(feature = "asr"), allow(dead_code))]
     Transcribe(TranscribeConfig),
+    #[cfg_attr(not(feature = "generate"), allow(dead_code))]
+    Generate(GenerateConfig),
 }
 
 impl OnnxConfig {
@@ -165,6 +202,10 @@ impl OnnxConfig {
     pub(crate) fn into_task(self) -> anyhow::Result<TaskConfig> {
         let foreign: &[(&str, bool)] = match self.task {
             OnnxTask::Embeddings => &[
+                ("n_predict", self.n_predict.is_some()),
+                ("cache_prompt", self.cache_prompt.is_some()),
+                ("slot_save_path", self.slot_save_path.is_some()),
+                ("cache_disk", self.cache_disk.is_some()),
                 ("features", !self.features.is_empty()),
                 ("outputs", self.outputs.is_some()),
                 ("input_name", self.input_name.is_some()),
@@ -172,6 +213,10 @@ impl OnnxConfig {
                 ("vector", self.vector.is_some()),
             ],
             OnnxTask::Score => &[
+                ("n_predict", self.n_predict.is_some()),
+                ("cache_prompt", self.cache_prompt.is_some()),
+                ("slot_save_path", self.slot_save_path.is_some()),
+                ("cache_disk", self.cache_disk.is_some()),
                 ("inputs", !self.inputs.is_empty()),
                 ("input", self.input.is_some()),
                 ("tokenizer", self.tokenizer.is_some()),
@@ -182,6 +227,10 @@ impl OnnxConfig {
                 ("vector", self.vector.is_some()),
             ],
             OnnxTask::Tensor => &[
+                ("n_predict", self.n_predict.is_some()),
+                ("cache_prompt", self.cache_prompt.is_some()),
+                ("slot_save_path", self.slot_save_path.is_some()),
+                ("cache_disk", self.cache_disk.is_some()),
                 ("input", self.input.is_some()),
                 ("tokenizer", self.tokenizer.is_some()),
                 ("numbers", !self.numbers.is_empty()),
@@ -189,6 +238,10 @@ impl OnnxConfig {
                 ("features", !self.features.is_empty()),
             ],
             OnnxTask::Transcribe => &[
+                ("n_predict", self.n_predict.is_some()),
+                ("cache_prompt", self.cache_prompt.is_some()),
+                ("slot_save_path", self.slot_save_path.is_some()),
+                ("cache_disk", self.cache_disk.is_some()),
                 ("input", self.input.is_some()),
                 ("tokenizer", self.tokenizer.is_some()),
                 ("numbers", !self.numbers.is_empty()),
@@ -201,6 +254,17 @@ impl OnnxConfig {
                 ("inputs", !self.inputs.is_empty()),
                 ("vector", self.vector.is_some()),
                 ("max_batch", self.max_batch.is_some()),
+            ],
+            OnnxTask::Generate => &[
+                ("numbers", !self.numbers.is_empty()),
+                ("max_len", self.max_len.is_some()),
+                ("pooling", self.pooling.is_some()),
+                ("normalize", self.normalize.is_some()),
+                ("features", !self.features.is_empty()),
+                ("outputs", self.outputs.is_some()),
+                ("input_name", self.input_name.is_some()),
+                ("inputs", !self.inputs.is_empty()),
+                ("vector", self.vector.is_some()),
             ],
         };
         if let Some((field, _)) = foreign.iter().find(|(_, set)| *set) {
@@ -220,13 +284,30 @@ impl OnnxConfig {
                 bail!("give `input_name` or `inputs`, not both");
             }
             for (name, input) in &self.inputs {
-                if input.value.is_some() && (input.from.is_some() || input.batch.is_some()) {
-                    bail!("`inputs.{name}` is a constant `value`; `from` and `batch` do not apply");
+                let message_only = [
+                    input.from.is_some(),
+                    input.batch.is_some(),
+                    input.state.is_some(),
+                    input.zeros.is_some(),
+                ];
+                if input.value.is_some() && message_only.contains(&true) {
+                    bail!(
+                        "`inputs.{name}` is a constant `value`; `from`, `batch`, `state` and `zeros` do not apply"
+                    );
                 }
             }
         }
         if self.task == OnnxTask::Transcribe && self.device != OnnxDevice::Cpu {
             bail!("task \"transcribe\" runs on the CPU only");
+        }
+        if self.n_predict.is_some_and(|n| n < -1) {
+            bail!("`n_predict` must be -1, 0 or positive");
+        }
+        if self.cache_disk == Some(0) {
+            bail!("`cache_disk` must be positive; leave out `slot_save_path` to store nothing");
+        }
+        if self.cache_disk.is_some() && self.slot_save_path.is_none() {
+            bail!("`cache_disk` limits the folder `slot_save_path`, which is missing");
         }
         Ok(match self.task {
             OnnxTask::Embeddings => {
@@ -271,6 +352,18 @@ impl OnnxConfig {
                 model: self.model,
                 threads: self.threads,
             }),
+            OnnxTask::Generate => TaskConfig::Generate(GenerateConfig {
+                model: self.model,
+                tokenizer: self.tokenizer,
+                input: self.input,
+                n_predict: self.n_predict,
+                slot_save_path: self.slot_save_path,
+                cache_prompt: self.cache_prompt,
+                cache_disk: self.cache_disk,
+                max_batch: self.max_batch,
+                threads: self.threads,
+                device: self.device,
+            }),
         })
     }
 }
@@ -296,6 +389,44 @@ mod tests {
             task(json!({ "task": "embeddings", "model": "m.onnx", "input": "x" })).unwrap(),
             TaskConfig::Embeddings(_)
         ));
+    }
+
+    #[test]
+    fn only_generate_reads_its_fields() {
+        let fields = json!({
+            "n_predict": -1, "cache_prompt": false, "slot_save_path": "kv", "cache_disk": 9
+        });
+        let with = |task_name: &str, fields: serde_json::Value| {
+            let mut config = json!({ "task": task_name, "model": "m.onnx" });
+            config
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            task(config)
+                .map(|t| matches!(t, TaskConfig::Generate(_)))
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(with("generate", fields.clone()), Ok(true));
+        assert_eq!(with("generate", json!({ "input": "x" })), Ok(true));
+        for task_name in ["embeddings", "score", "tensor", "transcribe"] {
+            for (field, value) in fields.as_object().unwrap() {
+                let error = with(task_name, json!({ field: value })).unwrap_err();
+                let expected = format!("`{field}` is not read by task \"{task_name}\"");
+                assert_eq!(error, expected);
+            }
+        }
+        for (fields, reason) in [
+            (json!({ "n_predict": -2 }), "`n_predict`"),
+            (
+                json!({ "slot_save_path": "kv", "cache_disk": 0 }),
+                "positive",
+            ),
+            (json!({ "cache_disk": 9 }), "`slot_save_path`"),
+            (json!({ "max_tokens": 9 }), "unknown field"),
+        ] {
+            let error = with("generate", fields).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
     }
 
     #[test]

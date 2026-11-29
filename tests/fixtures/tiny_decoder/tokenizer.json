@@ -1,0 +1,36 @@
+{
+ "version": "1.0",
+ "truncation": null,
+ "padding": null,
+ "added_tokens": [
+  {
+   "id": 0,
+   "content": "<eos>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": true
+  }
+ ],
+ "normalizer": null,
+ "pre_tokenizer": {
+  "type": "Whitespace"
+ },
+ "post_processor": null,
+ "decoder": null,
+ "model": {
+  "type": "WordLevel",
+  "vocab": {
+   "<eos>": 0,
+   "t1": 1,
+   "t2": 2,
+   "t3": 3,
+   "t4": 4,
+   "t5": 5,
+   "t6": 6,
+   "t7": 7
+  },
+  "unk_token": "<eos>"
+ }
+}

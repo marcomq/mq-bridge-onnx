@@ -204,6 +204,126 @@ async fn the_caller_carries_the_state_from_call_to_call() {
 }
 
 #[tokio::test]
+async fn a_state_input_starts_from_zeros_and_is_answered_under_its_name() {
+    let task = stateful_task(json!({
+        "inputs": {
+            "input": {},
+            "state": { "batch": false, "state": "stateN", "zeros": [2, 1, 2] },
+            "sr": { "value": 10 },
+        },
+        "outputs": ["output"],
+    }));
+    let publisher = decoding(json!({ "decode": "json" }), task).await;
+    let mut message = json!({ "input": [1, 2] });
+    for (chunk, sum, carried) in [([1, 2], 30.0, [1.0, 2.0]), ([3, 4], 70.0, [4.0, 6.0])] {
+        message["input"] = json!(chunk);
+        let answers = answers(
+            publisher.as_ref(),
+            vec![CanonicalMessage::from(message.to_string())],
+        )
+        .await;
+        let answer = answers[0].as_ref().expect("answered");
+        assert_eq!(answer["output"], json!([[sum]]));
+        assert!(answer.get("stateN").is_none(), "{answer}");
+        let next: Vec<Vec<Vec<f64>>> = serde_json::from_value(answer["state"].clone()).unwrap();
+        for layer in &next {
+            close(&json!(layer[0]), &carried);
+        }
+        message = answer.clone();
+    }
+}
+
+#[tokio::test]
+async fn zeros_need_a_state_and_the_input_shape() {
+    for (state, needle) in [
+        (
+            json!({ "batch": false, "zeros": [2, 1, 2] }),
+            "needs `state`",
+        ),
+        (
+            json!({ "batch": false, "state": "stateN", "zeros": [3, 1, 2] }),
+            "zeros",
+        ),
+        (json!({ "batch": false, "state": "nope" }), "'nope'"),
+    ] {
+        let task = stateful_task(json!({
+            "inputs": { "input": {}, "state": state, "sr": { "value": 10 } },
+        }));
+        let error = OnnxFactory
+            .create_publisher("onnx", &task)
+            .await
+            .err()
+            .expect("refused");
+        assert!(format!("{error:#}").contains(needle), "{error:#}");
+    }
+    for (inputs, needle) in [
+        (
+            json!({ "input": { "state": "stateN" }, "state": { "batch": false, "state": "stateN" } }),
+            "already another input's state",
+        ),
+        (
+            json!({
+                "input": { "from": "h", "state": "output" },
+                "state": { "batch": false, "from": "h", "state": "stateN" },
+            }),
+            "is already answered as 'h'",
+        ),
+        (
+            json!({
+                "input": { "batch": false, "from": "stateN", "state": "output" },
+                "state": { "batch": false, "state": "stateN" },
+            }),
+            "answered as 'stateN', which is also an output",
+        ),
+        (
+            json!({ "input": { "state": "output" }, "state": { "batch": false } }),
+            "give it `batch: false` too",
+        ),
+        (
+            json!({ "input": {}, "state": { "batch": false }, "sr": { "value": 10, "zeros": [1] } }),
+            "do not apply",
+        ),
+    ] {
+        let mut task = stateful_task(json!({ "outputs": ["output"] }));
+        task["inputs"]
+            .as_object_mut()
+            .unwrap()
+            .extend(inputs.as_object().unwrap().clone());
+        let error = OnnxFactory
+            .create_publisher("onnx", &task)
+            .await
+            .err()
+            .expect("refused");
+        assert!(format!("{error:#}").contains(needle), "{error:#}");
+    }
+}
+
+#[tokio::test]
+async fn a_state_is_answered_under_the_tensor_name_it_comes_from() {
+    let task = stateful_task(json!({
+        "inputs": {
+            "input": {},
+            "state": { "batch": false, "from": "h", "state": "stateN", "zeros": [2, 1, 2] },
+            "sr": { "value": 10 },
+        },
+    }));
+    let publisher = decoding(json!({ "decode": "json" }), task).await;
+    let mut message = json!({ "input": [1, 2] });
+    for (chunk, carried) in [([1, 2], [1.0, 2.0]), ([3, 4], [4.0, 6.0])] {
+        message["input"] = json!(chunk);
+        let answers = answers(
+            publisher.as_ref(),
+            vec![CanonicalMessage::from(message.to_string())],
+        )
+        .await;
+        let answer = answers[0].as_ref().expect("answered");
+        assert!(answer.get("state").is_none(), "{answer}");
+        close(&answer["h"][0][0], &carried);
+        message = answer.clone();
+    }
+}
+
+#[tokio::test]
 async fn a_missing_tensor_fails_its_message_alone() {
     let publisher = decoding(json!({ "decode": "json" }), stateful_task(json!({}))).await;
     let lookups = publisher

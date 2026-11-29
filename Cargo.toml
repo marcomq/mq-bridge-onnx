@@ -1,8 +1,8 @@
 [package]
 name = "mq-bridge-onnx"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.92"
 license = "MIT OR Apache-2.0"
 description = "Local ONNX inference endpoints for mq-bridge: text embeddings, tabular model scoring, image or tensor models and speech to text"
 repository = "https://github.com/marcomq/mq-bridge-onnx"
@@ -36,6 +36,8 @@ rubato = { version = "5", optional = true }
 schemars = "1.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Feature `generate`: keys and checksums of stored prompt blocks; mq-bridge needs it anyway.
+sha2 = { version = "0.11", optional = true }
 tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1.34", features = ["rt"] }
 tracing = "0.1"
@@ -52,7 +54,7 @@ tokio = { version = "1.34", features = ["rt-multi-thread", "macros"] }
 # load. Turn it off (`default-features = false`) when linking this crate
 # directly alongside another plugin, since both would define the same
 # `mq_bridge_plugin_v1` symbol.
-default = ["plugin", "image", "audio", "asr"]
+default = ["plugin", "image", "audio", "asr", "generate"]
 plugin = ["mq-bridge/plugin-sdk"]
 # decode `image` (PNG, JPEG) in the `onnx` middleware.
 image = ["dep:image"]
@@ -60,3 +62,5 @@ image = ["dep:image"]
 audio = ["dep:hound", "dep:rubato"]
 # task `transcribe`: speech to text with Parakeet TDT.
 asr = ["audio", "dep:parakeet-rs", "tokio/sync"]
+# task `generate`: text generation with a decoder-only language model.
+generate = ["dep:sha2"]
