@@ -151,10 +151,14 @@ impl PrefixCache {
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        // Not synced to disk: the checksum finds blocks a crash cut short.
+        // Not synced to disk: the checksum finds blocks a crash cut short. The file
+        // system's own time may lag behind the one `write` marks used blocks with.
         let written = options
             .open(&temporary)
-            .and_then(|mut file| file.write_all(&bytes))
+            .and_then(|mut file| {
+                file.write_all(&bytes)?;
+                file.set_modified(SystemTime::now())
+            })
             .and_then(|()| fs::rename(&temporary, path));
         if let Err(e) = written {
             let _ = fs::remove_file(&temporary);
