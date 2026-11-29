@@ -256,6 +256,64 @@ async fn zeros_need_a_state_and_the_input_shape() {
             .expect("refused");
         assert!(format!("{error:#}").contains(needle), "{error:#}");
     }
+    for (inputs, needle) in [
+        (
+            json!({ "input": { "state": "stateN" }, "state": { "batch": false, "state": "stateN" } }),
+            "already another input's state",
+        ),
+        (
+            json!({
+                "input": { "from": "h", "state": "output" },
+                "state": { "batch": false, "from": "h", "state": "stateN" },
+            }),
+            "is already answered as 'h'",
+        ),
+        (
+            json!({ "input": { "state": "output" }, "state": { "batch": false } }),
+            "give it `batch: false` too",
+        ),
+        (
+            json!({ "input": {}, "state": { "batch": false }, "sr": { "value": 10, "zeros": [1] } }),
+            "do not apply",
+        ),
+    ] {
+        let mut task = stateful_task(json!({}));
+        task["inputs"]
+            .as_object_mut()
+            .unwrap()
+            .extend(inputs.as_object().unwrap().clone());
+        let error = OnnxFactory
+            .create_publisher("onnx", &task)
+            .await
+            .err()
+            .expect("refused");
+        assert!(format!("{error:#}").contains(needle), "{error:#}");
+    }
+}
+
+#[tokio::test]
+async fn a_state_is_answered_under_the_tensor_name_it_comes_from() {
+    let task = stateful_task(json!({
+        "inputs": {
+            "input": {},
+            "state": { "batch": false, "from": "h", "state": "stateN", "zeros": [2, 1, 2] },
+            "sr": { "value": 10 },
+        },
+    }));
+    let publisher = decoding(json!({ "decode": "json" }), task).await;
+    let mut message = json!({ "input": [1, 2] });
+    for (chunk, carried) in [([1, 2], [1.0, 2.0]), ([3, 4], [4.0, 6.0])] {
+        message["input"] = json!(chunk);
+        let answers = answers(
+            publisher.as_ref(),
+            vec![CanonicalMessage::from(message.to_string())],
+        )
+        .await;
+        let answer = answers[0].as_ref().expect("answered");
+        assert!(answer.get("state").is_none(), "{answer}");
+        close(&answer["h"][0][0], &carried);
+        message = answer.clone();
+    }
 }
 
 #[tokio::test]

@@ -281,8 +281,8 @@ for its answer. `inputs` must name every model input. Once an input has
 `output` as `[[0.93]]` and `stateN` as `[2, 1, 128]`.
 
 `state` names the output holding an input's next value, so the caller needn't
-rename it. The answer carries `stateN` as `state` (and includes it even when
-`outputs` leaves it out), so you can send it back with the next chunk swapped
+rename it. The answer carries `stateN` as `state`, or as the input's `from` if
+set (and includes it even when `outputs` leaves it out), so you can send it back with the next chunk swapped
 in. A message without the tensor starts from zeros of shape `zeros`, which
 defaults to the input's shape when that has no free size:
 
@@ -336,6 +336,97 @@ by default and in the Python and npm packages: it adds `parakeet-rs`, `ndarray`,
 programs that do not transcribe can leave it out with `default-features = false`.
 On an Apple M1 with 4 threads the int8 export transcribes 10 s of speech in
 0.56 s, at a peak of about 840 MB.
+
+## Text generation
+
+Task `generate` continues a prompt with a decoder-only language model exported
+with its KV cache, as [optimum](https://huggingface.co/docs/optimum),
+onnx-community and [onnxruntime-genai](https://github.com/microsoft/onnxruntime-genai)'s
+model builder export them. With [uv](https://docs.astral.sh/uv/) installed, one
+command from this repository prepares a model and prints its configuration, chat
+markup included:
+
+```sh
+uv run scripts/import_llm.py Qwen/Qwen2.5-0.5B-Instruct
+```
+
+```yaml
+output:
+  custom:
+    name: onnx
+    config:
+      task: generate
+      model: "/models/Qwen2.5-0.5B-Instruct/model.onnx"
+      input: "<|im_start|>user\n${payload:question}<|im_end|>\n<|im_start|>assistant\n"
+      max_tokens: 200
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `input` | required | template of the prompt, chat markup included |
+| `tokenizer` | `tokenizer.json` next to the model | Hugging Face tokenizer file |
+| `max_tokens` | `256` | most tokens generated per message |
+| `max_batch` | `8` | most prompts generated together, see [Batches](#batches) |
+| `threads`, `device` | as above | |
+
+The answer is
+
+```json
+{"text": "Paris.", "prompt_tokens": 31, "tokens": 3, "finish_reason": "stop"}
+```
+
+with `finish_reason` `length` when `max_tokens` cut it. Generation stops at the
+`eos_token_id`s of `generation_config.json` (else `config.json`, else the
+builder's `genai_config.json`) next to the model or in the folder above. Tokens
+are picked greedily. The task feeds `input_ids`, `attention_mask`,
+`position_ids`, `use_cache_branch` and each `past_key_values.*` input from its
+`present.*` output, as float tensors. The KV cache lives only while a batch is
+generated. On the CPU, models with `GroupQueryAttention` add to it in place
+instead of copying it for each token; a test when the model opens checks that
+this keeps its logits. The task needs the cargo feature `generate`, which is on
+by default and adds no dependencies.
+
+### Importing a model
+
+`scripts/import_llm.py` writes a new folder with an int4 model for the CPU:
+
+- By default it takes a ready-made `model_q4.onnx` of the model's own repository,
+  of the one with `-ONNX` after its name, else of onnx-community, and prints which
+  one. It sets `accuracy_level` 4 so that ONNX Runtime may compute in int8. Where
+  the model's structure allows it, it also stores float embeddings that the
+  output layer shares in 8 bits, and computes logits for the last token only.
+- With `--torch`, for models without such an export, it builds the model with
+  PyTorch, which uv installs into an environment of its own, on Linux without
+  CUDA. PyTorch loads the model's original weights, so this takes a lot of
+  memory: with 8 GB of RAM, better not.
+
+The default never loads the whole model: importing Qwen2.5-0.5B-Instruct (777 MB,
+then 386 MB) took up to 380 MB of memory, plus mapped file pages that the system
+can free at any time. In `mqb`, 24 prompts then took about 550 MB, or 820 MB with
+such pages.
+
+Gated models need `hf auth login` first. Other exports run without the script,
+but often much slower. Qwen2.5-0.5B-Instruct, one prompt, 60 tokens, on an Apple
+M1 CPU with 4 threads:
+
+| Model | Tokens/s |
+| --- | --- |
+| onnx-community `model_q4.onnx` | 13 |
+| onnx-community `model_int8.onnx` | 15 |
+| imported | about 100 |
+
+### Batches
+
+Prompts with the same number of tokens are generated together. Those of other
+lengths are padded on the left to join them only if that keeps the model's
+logits, which is tested on this CPU with sample prompts when the model opens,
+and if the longest prompt plus `max_tokens` fits the model's context length.
+Padding changes the answers of many fused or int8-computing exports, so for these
+only prompts of equal length are batched.
+
+Avoid dynamically quantized exports (`model_int8.onnx`, `model_quantized.onnx`):
+they scale a whole batch at once, so even prompts of equal length change each
+other's answers. Set `max_batch: 1` to rule out any effect of other prompts.
 
 ## URIs
 

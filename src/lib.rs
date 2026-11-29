@@ -13,7 +13,9 @@
 //!   LightGBM export;
 //! * `tensor`: a tensor per message to the model's outputs or to one vector, e.g.
 //!   an image embedding;
-//! * `transcribe`, with feature `asr`: speech to text with Parakeet TDT.
+//! * `transcribe`, with feature `asr`: speech to text with Parakeet TDT;
+//! * `generate`, with feature `generate`: a prompt to its continuation by a
+//!   decoder-only language model.
 //!
 //! The `onnx` middleware makes those tensors: it decodes, with feature `image`, a
 //! PNG or JPEG image, a JSON array (or an object of named arrays), a `.npy` file
@@ -34,6 +36,8 @@ mod audio;
 mod config;
 mod decode;
 mod embeddings;
+#[cfg(feature = "generate")]
+mod generate;
 #[cfg(feature = "image")]
 mod preprocess;
 mod runtime;
@@ -116,6 +120,17 @@ impl CustomEndpointFactory for OnnxFactory {
             TaskConfig::Transcribe(_) => {
                 return Err(InvalidConfig(anyhow!(
                     "onnx: task \"transcribe\" needs mq-bridge-onnx built with feature `asr`"
+                ))
+                .into());
+            }
+            #[cfg(feature = "generate")]
+            TaskConfig::Generate(config) => {
+                Box::new(generate::OnnxGeneratePublisher::new(config).await?)
+            }
+            #[cfg(not(feature = "generate"))]
+            TaskConfig::Generate(_) => {
+                return Err(InvalidConfig(anyhow!(
+                    "onnx: task \"generate\" needs mq-bridge-onnx built with feature `generate`"
                 ))
                 .into());
             }

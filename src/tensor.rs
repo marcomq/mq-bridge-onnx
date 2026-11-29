@@ -49,6 +49,8 @@ enum Source {
         /// The input's dimensions, after the batch one when `batched`; -1 or 0 where any size goes.
         dims: Vec<i64>,
         batched: bool,
+        /// The input has a `state` output, answered under `tensor`'s name.
+        state: bool,
         /// Fed when the message lacks the tensor: the first state.
         zeros: Option<TensorData>,
     },
@@ -72,9 +74,11 @@ impl Plan {
             Source::Constant(_) => None,
         })
     }
+}
 
-    fn is_state(&self, input: &str) -> bool {
-        self.renames.iter().any(|(_, key)| key == input)
+impl Feed {
+    fn is_state(&self) -> bool {
+        matches!(self.source, Source::Message { state: true, .. })
     }
 }
 
@@ -203,10 +207,16 @@ fn plan_for(
             .map(|i| i.from.clone().unwrap_or_else(|| name.clone()));
         let input = input.unwrap_or_default();
         if let Some(output) = &input.state {
-            if input.value.is_some() {
-                bail!("`inputs.{name}` is a constant `value`; it cannot have a `state`");
+            if renames.iter().any(|(o, _)| o == output) {
+                bail!("`inputs.{name}.state`: output '{output}' is already another input's state");
             }
-            renames.push((output.clone(), name.clone()));
+            let key = input.from.clone().unwrap_or_else(|| name.clone());
+            if renames.iter().any(|(_, k)| *k == key) {
+                bail!(
+                    "`inputs.{name}.state`: another input's state is already answered as '{key}'"
+                );
+            }
+            renames.push((output.clone(), key));
         }
         let source = if let Some(value) = &input.value {
             let constant = TensorData::from_json_value(value, element)
@@ -226,6 +236,7 @@ fn plan_for(
             }
             Source::Message {
                 tensor,
+                state: input.state.is_some(),
                 zeros: zeros_for(&name, &input, element, &shape)?,
                 dims: shape,
                 batched: false,
@@ -237,6 +248,7 @@ fn plan_for(
             scoring::check_batch(&name, *batch, max_batch)?;
             Source::Message {
                 tensor,
+                state: input.state.is_some(),
                 zeros: zeros_for(&name, &input, element, dims)?,
                 dims: dims.to_vec(),
                 batched: true,
@@ -258,6 +270,23 @@ fn plan_for(
     let whole = feeds
         .iter()
         .any(|feed| matches!(feed.source, Source::Message { batched: false, .. }));
+    for feed in &feeds {
+        if whole
+            && matches!(
+                feed.source,
+                Source::Message {
+                    batched: true,
+                    state: true,
+                    ..
+                }
+            )
+        {
+            bail!(
+                "the state of `inputs.{}` is answered whole, as another input has `batch: false`; give it `batch: false` too",
+                feed.input
+            );
+        }
+    }
     let answer = match answer {
         Ok(vector) => {
             if whole {
@@ -279,7 +308,7 @@ fn plan_for(
                 }
                 if output != key && names.contains(key) {
                     bail!(
-                        "`inputs.{key}.state` answers '{output}' as '{key}', which is also an output"
+                        "the `state` output '{output}' is answered as '{key}', which is also an output"
                     );
                 }
             }
@@ -304,12 +333,12 @@ fn sample_of(plan: &Plan, message: &CanonicalMessage) -> anyhow::Result<Sample> 
     let tensors = TensorData::all_of_message(message)?;
     let only_one = plan
         .message_feeds()
-        .filter(|(feed, ..)| !plan.is_state(&feed.input))
+        .filter(|(feed, ..)| !feed.is_state())
         .count()
         == 1;
     let mut sample = Vec::with_capacity(tensors.len());
     for (feed, wanted, dims) in plan.message_feeds() {
-        let state = plan.is_state(&feed.input);
+        let state = feed.is_state();
         let found = match (tensors.as_slice(), wanted) {
             ([(None, _)], _) | ([_], None) if only_one && !state => Some(0),
             (_, Some(wanted)) => tensors
@@ -372,8 +401,11 @@ fn zeros_for(
             None => return Ok(None),
         },
     };
-    let bytes = vec![0; shape.iter().product::<usize>() * dtype.size()];
-    let zeros = TensorData::new(dtype, shape, bytes)?;
+    let size = shape
+        .iter()
+        .try_fold(dtype.size(), |size, d| size.checked_mul(*d))
+        .ok_or_else(|| anyhow!("`inputs.{name}.zeros` {shape:?} is too large"))?;
+    let zeros = TensorData::new(dtype, shape, vec![0; size])?;
     fits(name, dims, &zeros).with_context(|| format!("`inputs.{name}.zeros`"))?;
     Ok(Some(zeros))
 }

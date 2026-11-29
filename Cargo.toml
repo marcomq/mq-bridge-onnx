@@ -52,7 +52,7 @@ tokio = { version = "1.34", features = ["rt-multi-thread", "macros"] }
 # load. Turn it off (`default-features = false`) when linking this crate
 # directly alongside another plugin, since both would define the same
 # `mq_bridge_plugin_v1` symbol.
-default = ["plugin", "image", "audio", "asr"]
+default = ["plugin", "image", "audio", "asr", "generate"]
 plugin = ["mq-bridge/plugin-sdk"]
 # decode `image` (PNG, JPEG) in the `onnx` middleware.
 image = ["dep:image"]
@@ -60,3 +60,5 @@ image = ["dep:image"]
 audio = ["dep:hound", "dep:rubato"]
 # task `transcribe`: speech to text with Parakeet TDT.
 asr = ["audio", "dep:parakeet-rs", "tokio/sync"]
+# task `generate`: text generation with a decoder-only language model; no extra dependencies.
+generate = []

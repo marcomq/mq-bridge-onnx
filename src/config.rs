@@ -22,15 +22,17 @@ pub struct OnnxConfig {
     /// for transcribe, the model's folder.
     #[schemars(extend("x-mqb-uri" = "filepath"))]
     pub model: String,
-    /// Embeddings: template of the text to embed, e.g. `${payload:body}`.
+    /// Embeddings and generate: template of the text to embed or the prompt, e.g. `${payload:body}`.
     pub input: Option<String>,
-    /// Embeddings: path of `tokenizer.json`. Defaults to the one next to the model.
+    /// Embeddings and generate: path of `tokenizer.json`. Defaults to the one next to the model.
     pub tokenizer: Option<String>,
     /// Embeddings: templates of numbers appended to the vector as given; missing = null.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub numbers: Vec<String>,
     /// Embeddings: tokens per text; longer texts are cut. Defaults to 128. Memory grows with its square.
     pub max_len: Option<usize>,
+    /// Generate: most tokens generated per message. Defaults to 256.
+    pub max_tokens: Option<usize>,
     /// Embeddings and tensor `vector`: how token vectors become one vector. Defaults to mean.
     pub pooling: Option<OnnxPooling>,
     /// Embeddings and tensor `vector`: scale each vector to length 1, before `numbers` are appended. Defaults to true.
@@ -47,7 +49,7 @@ pub struct OnnxConfig {
     pub inputs: BTreeMap<String, OnnxInput>,
     /// Tensor: answer with this output as one flat vector instead of an object of outputs.
     pub vector: Option<String>,
-    /// Messages per inference call. Defaults to 32 for embeddings and tensor, 256 for score.
+    /// Messages per inference call. Defaults to 32 for embeddings and tensor, 256 for score, 8 for generate.
     pub max_batch: Option<usize>,
     /// CPU threads of one inference call. Defaults to 2.
     pub threads: Option<usize>,
@@ -68,6 +70,9 @@ pub enum OnnxTask {
     Tensor,
     /// Speech, as WAV or decoded by the `onnx` middleware, to text with Parakeet TDT. Feature `asr`.
     Transcribe,
+    /// A prompt to its continuation by a decoder-only language model exported with
+    /// its KV cache. Feature `generate`.
+    Generate,
 }
 
 /// Where a model input of task `tensor` comes from: a tensor of the message, or a constant.
@@ -83,7 +88,7 @@ pub struct OnnxInput {
     /// false passes the tensor whole, as for a state `[2, 1, 128]`, and needs `max_batch: 1`.
     pub batch: Option<bool>,
     /// The model output holding this input's next value, e.g. `stateN`. It is answered
-    /// under this input's name, so the answer can go back as the next message.
+    /// under this input's `from`, or its name, so the answer can go back as the next message.
     pub state: Option<String>,
     /// The shape of the zeros a message without this tensor starts from, e.g. `[2, 1, 128]`.
     /// Needs `state`; defaults to the input's shape when that has no free size.
@@ -151,6 +156,18 @@ pub(crate) struct TensorConfig {
     pub device: OnnxDevice,
 }
 
+#[cfg_attr(not(feature = "generate"), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub(crate) struct GenerateConfig {
+    pub model: String,
+    pub tokenizer: Option<String>,
+    pub input: String,
+    pub max_tokens: Option<usize>,
+    pub max_batch: Option<usize>,
+    pub threads: Option<usize>,
+    pub device: OnnxDevice,
+}
+
 #[cfg_attr(not(feature = "asr"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub(crate) struct TranscribeConfig {
@@ -164,6 +181,8 @@ pub(crate) enum TaskConfig {
     Tensor(TensorConfig),
     #[cfg_attr(not(feature = "asr"), allow(dead_code))]
     Transcribe(TranscribeConfig),
+    #[cfg_attr(not(feature = "generate"), allow(dead_code))]
+    Generate(GenerateConfig),
 }
 
 impl OnnxConfig {
@@ -171,6 +190,7 @@ impl OnnxConfig {
     pub(crate) fn into_task(self) -> anyhow::Result<TaskConfig> {
         let foreign: &[(&str, bool)] = match self.task {
             OnnxTask::Embeddings => &[
+                ("max_tokens", self.max_tokens.is_some()),
                 ("features", !self.features.is_empty()),
                 ("outputs", self.outputs.is_some()),
                 ("input_name", self.input_name.is_some()),
@@ -178,6 +198,7 @@ impl OnnxConfig {
                 ("vector", self.vector.is_some()),
             ],
             OnnxTask::Score => &[
+                ("max_tokens", self.max_tokens.is_some()),
                 ("inputs", !self.inputs.is_empty()),
                 ("input", self.input.is_some()),
                 ("tokenizer", self.tokenizer.is_some()),
@@ -188,6 +209,7 @@ impl OnnxConfig {
                 ("vector", self.vector.is_some()),
             ],
             OnnxTask::Tensor => &[
+                ("max_tokens", self.max_tokens.is_some()),
                 ("input", self.input.is_some()),
                 ("tokenizer", self.tokenizer.is_some()),
                 ("numbers", !self.numbers.is_empty()),
@@ -195,6 +217,7 @@ impl OnnxConfig {
                 ("features", !self.features.is_empty()),
             ],
             OnnxTask::Transcribe => &[
+                ("max_tokens", self.max_tokens.is_some()),
                 ("input", self.input.is_some()),
                 ("tokenizer", self.tokenizer.is_some()),
                 ("numbers", !self.numbers.is_empty()),
@@ -207,6 +230,17 @@ impl OnnxConfig {
                 ("inputs", !self.inputs.is_empty()),
                 ("vector", self.vector.is_some()),
                 ("max_batch", self.max_batch.is_some()),
+            ],
+            OnnxTask::Generate => &[
+                ("numbers", !self.numbers.is_empty()),
+                ("max_len", self.max_len.is_some()),
+                ("pooling", self.pooling.is_some()),
+                ("normalize", self.normalize.is_some()),
+                ("features", !self.features.is_empty()),
+                ("outputs", self.outputs.is_some()),
+                ("input_name", self.input_name.is_some()),
+                ("inputs", !self.inputs.is_empty()),
+                ("vector", self.vector.is_some()),
             ],
         };
         if let Some((field, _)) = foreign.iter().find(|(_, set)| *set) {
@@ -226,8 +260,16 @@ impl OnnxConfig {
                 bail!("give `input_name` or `inputs`, not both");
             }
             for (name, input) in &self.inputs {
-                if input.value.is_some() && (input.from.is_some() || input.batch.is_some()) {
-                    bail!("`inputs.{name}` is a constant `value`; `from` and `batch` do not apply");
+                let message_only = [
+                    input.from.is_some(),
+                    input.batch.is_some(),
+                    input.state.is_some(),
+                    input.zeros.is_some(),
+                ];
+                if input.value.is_some() && message_only.contains(&true) {
+                    bail!(
+                        "`inputs.{name}` is a constant `value`; `from`, `batch`, `state` and `zeros` do not apply"
+                    );
                 }
             }
         }
@@ -277,6 +319,20 @@ impl OnnxConfig {
                 model: self.model,
                 threads: self.threads,
             }),
+            OnnxTask::Generate => {
+                let Some(input) = self.input else {
+                    bail!("task \"generate\" needs `input`, the template of the prompt");
+                };
+                TaskConfig::Generate(GenerateConfig {
+                    model: self.model,
+                    tokenizer: self.tokenizer,
+                    input,
+                    max_tokens: self.max_tokens,
+                    max_batch: self.max_batch,
+                    threads: self.threads,
+                    device: self.device,
+                })
+            }
         })
     }
 }
@@ -302,6 +358,27 @@ mod tests {
             task(json!({ "task": "embeddings", "model": "m.onnx", "input": "x" })).unwrap(),
             TaskConfig::Embeddings(_)
         ));
+    }
+
+    #[test]
+    fn generate_needs_a_prompt_and_owns_max_tokens() {
+        assert!(matches!(
+            task(json!({ "task": "generate", "model": "m.onnx", "input": "x", "max_tokens": 9 }))
+                .unwrap(),
+            TaskConfig::Generate(_)
+        ));
+        let error = task(json!({ "task": "generate", "model": "m.onnx" }))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("`input`"), "{error}");
+        let error =
+            task(json!({ "task": "embeddings", "model": "m.onnx", "input": "x", "max_tokens": 9 }))
+                .err()
+                .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "`max_tokens` is not read by task \"embeddings\""
+        );
     }
 
     #[test]
