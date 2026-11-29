@@ -324,6 +324,9 @@ fn rows_of(value: &DynValue, rows: usize, whole: bool) -> anyhow::Result<Vec<Val
                 TensorElementType::Int32 => {
                     cells(value.try_extract_tensor::<i32>(), |x| Value::from(*x))?
                 }
+                TensorElementType::Uint8 => {
+                    cells(value.try_extract_tensor::<u8>(), |x| Value::from(*x))?
+                }
                 TensorElementType::Bool => {
                     cells(value.try_extract_tensor::<bool>(), |x| Value::from(*x))?
                 }
@@ -463,6 +466,16 @@ mod tests {
 
         let text = CanonicalMessage::from(r#"{"a": "high"}"#);
         assert!(features_of("feature", &templates[..1], &text).is_err());
+    }
+
+    #[test]
+    fn uint8_outputs_are_numbers() {
+        let tensor = Tensor::from_array(([2, 2], vec![0u8, 1, 128, 255])).unwrap();
+        let tensor = tensor.into_dyn();
+        let rows = rows_of(&tensor, 2, false).unwrap();
+        assert_eq!(rows, [json!([0, 1]), json!([128, 255])]);
+        let whole = rows_of(&tensor, 1, true).unwrap();
+        assert_eq!(whole, [json!([[0, 1], [128, 255]])]);
     }
 
     #[test]

@@ -302,10 +302,12 @@ fn plan_for(
         }
         Err(outputs) => {
             let mut names = scoring::outputs_of(model, outputs)?;
-            for (output, key) in &renames {
+            for (output, _) in &renames {
                 if !names.contains(output) {
                     names.extend(scoring::outputs_of(model, Some(vec![output.clone()]))?);
                 }
+            }
+            for (output, key) in &renames {
                 if output != key && names.contains(key) {
                     bail!(
                         "the `state` output '{output}' is answered as '{key}', which is also an output"

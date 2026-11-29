@@ -1011,9 +1011,9 @@ dependencies = [
 
 [[package]]
 name = "mq-bridge"
-version = "1.6.2"
+version = "1.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5920db06950ffe9450fb6cd47b3e4c7b0a7269901154a1c4887f61ba4fbfd158"
+checksum = "d4d511444ef6966d0228e4c3151f841a10d6eebeb2167aa91a9b7cb9477836ea"
 dependencies = [
  "anyhow",
  "async-channel",

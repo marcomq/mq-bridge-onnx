@@ -330,10 +330,17 @@ fn hints_of(model: &str) -> anyhow::Result<(Vec<u32>, Option<usize>, Option<usiz
         .find(|ids| !ids.is_empty())
         .unwrap_or_default();
     let size = |value: &Value| value.as_u64().and_then(|n| usize::try_from(n).ok());
-    let context = config
-        .as_ref()
-        .and_then(|c| size(&c["max_position_embeddings"]))
-        .or_else(|| genai.as_ref().and_then(|c| size(&c["context_length"])));
+    let limit = |c: &Option<Value>, field: &str| c.as_ref().and_then(|c| size(&c[field]));
+    let context = limit(&config, "max_position_embeddings")
+        .map(|n| (n, "`max_position_embeddings` in config.json"))
+        .or_else(|| {
+            limit(&genai, "context_length")
+                .map(|n| (n, "`model.context_length` in genai_config.json"))
+        });
+    if let Some((0, place)) = context {
+        bail!("{place} of model '{model}' is 0; the context length must be positive");
+    }
+    let context = context.map(|(n, _)| n);
     let head_dim = genai
         .as_ref()
         .and_then(|c| size(&c["decoder"]["head_size"]));

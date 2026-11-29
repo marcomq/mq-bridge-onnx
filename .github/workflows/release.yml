@@ -91,7 +91,7 @@ jobs:
         working-directory: node
         run: |
           npm install --no-package-lock
-          python -m pip install "mq-bridge[plugin-packaging]==0.4.18"
+          python -m pip install "mq-bridge[plugin-packaging]==1.7.0"
 
       - name: Stage npm native library
         shell: bash

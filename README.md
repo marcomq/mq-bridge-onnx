@@ -478,14 +478,16 @@ To fill the cache ahead, send the common beginning with `n_predict: 0`.
 - **Size:** each token takes layers × 2 × KV heads × head size × 4 bytes. By that
   formula, 1,000 tokens take about 25 MB for Qwen2.5-0.5B and about 229 MB for
   Llama-3.2-3B. Beyond `cache_disk`, the blocks not used for longest are deleted
-  until 90 % of it is left. Processes may share a folder, but each counts only its
-  own new blocks, so the folder can exceed the limit for a while. Whether loading
+  until 90 % of it is left. Processes may share a folder, but after opening, each
+  counts only its own new blocks. If none of them reaches the limit by its own
+  count, the folder stays over it until one does, or until an endpoint that uses
+  the folder opens again: both check the size of the whole folder. Whether loading
   is faster than computing depends on the model and the disk.
-- **Changed models:** blocks belong to the contents of the model file and of all
-  other files next to it except `.onnx` ones, wherever they are, so blocks can be
-  copied to another machine with the same model. All these files are read once
-  when the model opens. Keep external weights next to the model: weights elsewhere
-  are not noticed, so empty the folder when they change. `slot_save_path` must not
+- **Changed models:** blocks belong to the contents of the model file, of the
+  external weights it names, and of all other files next to it except `.onnx`
+  ones. The model's folder does not matter, so blocks can be copied to another
+  machine with the same model. All these files are read once when the model opens.
+  `slot_save_path` must not
   be the model's own folder; a folder inside it is fine. A new version of this
   crate or another CPU architecture starts afresh. CPUs of one architecture can
   still round differently, and the test covers only the one it runs on.

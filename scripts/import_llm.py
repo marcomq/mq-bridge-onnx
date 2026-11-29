@@ -91,16 +91,39 @@ def tune(model, out, work):
     repo, files = ready_made(model)
     print(f"Using the ready-made export of {repo}")
     out.mkdir()
+    download = (work / "download").resolve()
     for file in files:
-        if file.startswith("onnx/model_q4.onnx"):
-            path = Path(hf_hub_download(repo, file, local_dir=work / "download"))
+        if "/" not in file and file.endswith((".json", ".jinja")):
+            path = Path(hf_hub_download(repo, file, local_dir=download))
             path.rename(out / path.name)
-        elif "/" not in file and file.endswith((".json", ".jinja")):
-            path = Path(hf_hub_download(repo, file, local_dir=work / "download"))
-            path.rename(out / path.name)
-    convert(out / "model_q4.onnx", out)
-    for path in out.glob("model_q4.onnx*"):
-        path.unlink()
+    source = Path(hf_hub_download(repo, "onnx/model_q4.onnx", local_dir=download))
+    for path in sorted({beside(source, name) for name in locations(source)}):
+        hf_hub_download(repo, path.relative_to(download).as_posix(), local_dir=download)
+    convert(source, out)
+
+
+def beside(source, name):
+    """The file that the model `source` calls `name`, which must not be elsewhere."""
+    folder = source.parent.resolve()
+    path = (folder / name).resolve()
+    if not path.is_relative_to(folder):
+        raise ValueError(f"the model's weights are outside of its folder: {name}")
+    return path
+
+
+def locations(source):
+    """What the model calls the files of its weights."""
+    with (
+        open(source, "rb") as file,
+        mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data,
+    ):
+        tensors = [
+            without_data(data, value, end)[0]
+            for graph, _, at, stop in fields(data, 0, len(data)) if graph == 7
+            for number, _, value, end in fields(data, at, stop) if number == 5
+        ]
+    external = [t for t in tensors if t.data_location == TensorProto.EXTERNAL]
+    return {e.value for t in external for e in t.external_data if e.key == "location"}
 
 
 def convert(source, out):
@@ -137,8 +160,7 @@ def read(source, files):
 
     def mapped(name):
         if name not in files:
-            # Only the name: a model must not point at files elsewhere.
-            with open(source.parent / Path(name).name, "rb") as file:
+            with open(beside(source, name), "rb") as file:
                 files[name] = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
         return files[name]
 
@@ -152,16 +174,10 @@ def read(source, files):
             if number != 5:  # GraphProto.initializer
                 graph += data[start:end]
                 continue
-            rest, raw = bytearray(), None
-            for number, at, inner, stop in fields(data, value, end):
-                if number == 9:  # TensorProto.raw_data
-                    raw = (inner, stop)
-                else:
-                    rest += data[at:stop]
+            tensor, raw = without_data(data, value, end)
             if raw and raw[1] - raw[0] >= 1024:
-                weights.append((TensorProto.FromString(bytes(rest)), data, *raw))
+                weights.append((tensor, data, *raw))
                 continue
-            tensor = TensorProto.FromString(data[value:end])
             if tensor.data_location != TensorProto.EXTERNAL:
                 graph += data[start:end]
                 continue
@@ -175,6 +191,17 @@ def read(source, files):
     model = onnx.ModelProto.FromString(bytes(top))
     model.graph.ParseFromString(bytes(graph))
     return model, weights
+
+
+def without_data(data, at, end):
+    """The tensor in data[at:end] without its raw data, and the start and end of that."""
+    rest, raw = bytearray(), None
+    for number, start, value, stop in fields(data, at, end):
+        if number == 9:  # TensorProto.raw_data
+            raw = (value, stop)
+        else:
+            rest += data[start:stop]
+    return TensorProto.FromString(bytes(rest)), raw
 
 
 def fields(data, at, end):
@@ -240,6 +267,7 @@ def share_embedding(graph, weights):
         or tensor.data_type != TensorProto.FLOAT
         or len(tensor.dims) != 2
         or tensor.dims[1] % 32
+        or any(list(a.ints) != [1, 0] for a in turn.attribute if a.name == "perm")
         or sum(turn.output[0] in n.input for n in graph.node) != 1
         or any(n.op_type != "Gather" for n in gathers)
         or any(a.name == "axis" and a.i for n in gathers for a in n.attribute)
@@ -263,14 +291,19 @@ def share_embedding(graph, weights):
 def only_last_logits(graph):
     """Skips the logits of all tokens but the last, which are large and not used."""
     head = output_layer(graph)
+    if head is None:
+        return
+    # The output layer keeps the rank, so its input then is [batch, tokens, size] too.
+    logits = next(o for o in graph.output if o.name == "logits").type.tensor_type.shape
+    if len(logits.dim) != 3:
+        return
     for index, node in enumerate(graph.node):
         if node == head:
             graph.initializer.append(helper.make_tensor("last_token", TensorProto.INT64, [1], [-1]))
             gather = helper.make_node("Gather", [node.input[0], "last_token"], ["last_hidden"], axis=1)
             node.input[0] = "last_hidden"
             graph.node.insert(index, gather)
-            logits = next(o for o in graph.output if o.name == "logits")
-            logits.type.tensor_type.shape.dim[1].dim_value = 1
+            logits.dim[1].dim_value = 1
             return
 
 

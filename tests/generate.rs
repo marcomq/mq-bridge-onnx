@@ -7,6 +7,8 @@
 // sequence's length as the next token, so a cache or mask fed wrong shows.
 #![cfg(feature = "generate")]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use mq_bridge::CanonicalMessage;
 use mq_bridge::traits::{CustomEndpointFactory, MessagePublisher};
 use mq_bridge_onnx::OnnxFactory;
@@ -217,7 +219,10 @@ async fn generated_with(
     extra: Value,
     prompts: &[&str],
 ) -> Vec<Result<Value, String>> {
-    let folder = std::env::temp_dir().join(format!("tiny_{model}_{}", std::process::id()));
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let name = format!("tiny_{model}_{}_{count}", std::process::id());
+    let folder = std::env::temp_dir().join(name);
     std::fs::create_dir_all(&folder).unwrap();
     let fixtures = std::path::Path::new(DECODER).parent().unwrap();
     for file in [model, "tokenizer.json", "generation_config.json"] {
@@ -338,6 +343,37 @@ async fn n_predict_minus_1_needs_and_reaches_the_context_length() {
     assert_eq!(answer["content"], "t3 t4 t5");
     assert_eq!(answer["stop_type"], "limit");
     assert_eq!(answers[1].as_ref().unwrap()["content"], "t5");
+}
+
+#[tokio::test]
+async fn a_context_length_of_0_is_refused() {
+    let folder = std::env::temp_dir().join(format!("tiny_zero_{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let fixtures = std::path::Path::new(DECODER).parent().unwrap();
+    for file in ["model.onnx", "tokenizer.json"] {
+        std::fs::copy(fixtures.join(file), folder.join(file)).unwrap();
+    }
+    let task = json!({ "task": "generate", "model": folder.join("model.onnx") });
+    let genai = |context: usize| json!({ "model": { "context_length": context } });
+    let mut errors = Vec::new();
+    for (config, genai) in [
+        (json!({ "max_position_embeddings": 0 }), genai(5)),
+        (json!({}), genai(0)),
+        (json!({ "max_position_embeddings": -1 }), genai(5)),
+    ] {
+        std::fs::write(folder.join("config.json"), config.to_string()).unwrap();
+        std::fs::write(folder.join("genai_config.json"), genai.to_string()).unwrap();
+        let opened = OnnxFactory.create_publisher("onnx", &task).await;
+        errors.push(opened.err().map(|e| format!("{e:#}")));
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+    for (error, place) in errors.iter().zip([
+        "`max_position_embeddings` in config.json",
+        "`model.context_length` in genai_config.json",
+    ]) {
+        assert!(error.as_ref().unwrap().contains(place), "{error:?}");
+    }
+    assert_eq!(errors[2], None, "an invalid value is no limit");
 }
 
 /// Files in a folder of stored blocks.

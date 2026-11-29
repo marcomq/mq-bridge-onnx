@@ -8,8 +8,9 @@
 //! covers the model and all tokens up to its end, so prompts share their common
 //! blocks. Neither keys nor contents depend on where the model or the folder is.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -197,19 +198,31 @@ fn folder_of(file: &Path) -> &Path {
     }
 }
 
-/// Covers the model file and, as they may hold its weights, all files next to it
-/// that are no models themselves. Neither paths nor times count, so a copy of the
-/// model has the same fingerprint.
+/// Covers the model file, the files it names as its weights and all files next to
+/// it that are no models themselves. Neither the model's folder nor times count, so
+/// a copy of the model has the same fingerprint.
 fn fingerprint(model: &Path, layout: &str) -> io::Result<Key> {
-    let mut files = vec![model.to_path_buf()];
-    for entry in fs::read_dir(folder_of(model))? {
-        let path = entry?.path();
+    let folder = folder_of(model);
+    let mut files = BTreeMap::new();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let path = entry.path();
         if path.extension().is_none_or(|e| e != "onnx") && path.is_file() {
-            files.push(path);
+            files.insert(entry.file_name(), path);
         }
     }
-    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-    files.dedup_by(|a, b| a.file_name() == b.file_name());
+    // ONNX Runtime's own format is no protobuf.
+    if model.extension().is_none_or(|e| e != "ort") {
+        for location in external_data(model)? {
+            let path = folder.join(&location);
+            // ONNX Runtime has opened the model, so it does not need a missing file.
+            if path.is_file() {
+                files.insert(location.into(), path);
+            }
+        }
+    }
+    let name = model.file_name().unwrap_or_default();
+    files.insert(name.to_os_string(), model.to_path_buf());
     let mut hash = Sha256::new();
     hash.update(FORMAT);
     let mut add = |part: &[u8]| {
@@ -220,11 +233,121 @@ fn fingerprint(model: &Path, layout: &str) -> io::Result<Key> {
     add(std::env::consts::ARCH.as_bytes());
     add(&(BLOCK as u64).to_le_bytes());
     add(layout.as_bytes());
-    for file in files {
-        add(file.file_name().unwrap_or_default().as_encoded_bytes());
+    for (name, file) in files {
+        add(name.as_encoded_bytes());
         add(&hash_of(&file)?);
     }
     Ok(hash.finalize().into())
+}
+
+/// The locations of the model's external data, as the model gives them.
+fn external_data(model: &Path) -> io::Result<BTreeSet<String>> {
+    let file = File::open(model)?;
+    let end = file.metadata()?.len();
+    let mut found = BTreeSet::new();
+    let mut reader = OnnxReader {
+        file: BufReader::new(file),
+        at: 0,
+    };
+    reader.locations(Message::Model, end, &mut found)?;
+    Ok(found)
+}
+
+/// The protobuf messages of an ONNX file that lead to the places of external data.
+#[derive(Clone, Copy)]
+enum Message {
+    Model,
+    Graph,
+    Function,
+    Node,
+    Attribute,
+    SparseTensor,
+    Tensor,
+    ExternalData,
+}
+
+impl Message {
+    /// The message in the given field, unless it leads to no external data.
+    fn child(self, field: u64) -> Option<Self> {
+        Some(match (self, field) {
+            (Self::Model, 7) | (Self::Attribute, 6 | 11) => Self::Graph,
+            (Self::Model, 25) => Self::Function,
+            (Self::Graph, 1) | (Self::Function, 7) => Self::Node,
+            (Self::Node, 5) | (Self::Function, 11) => Self::Attribute,
+            (Self::Graph, 15) | (Self::Attribute, 22 | 23) => Self::SparseTensor,
+            (Self::Graph, 5) | (Self::Attribute, 5 | 10) | (Self::SparseTensor, 1 | 2) => {
+                Self::Tensor
+            }
+            (Self::Tensor, 13) => Self::ExternalData,
+            _ => return None,
+        })
+    }
+}
+
+/// Skips the weights in a model file, which may not fit into memory.
+struct OnnxReader {
+    file: BufReader<File>,
+    at: u64,
+}
+
+impl OnnxReader {
+    /// Adds the locations in the `message` that ends at `end` to `found`.
+    fn locations(
+        &mut self,
+        message: Message,
+        end: u64,
+        found: &mut BTreeSet<String>,
+    ) -> io::Result<()> {
+        let invalid = || io::Error::new(ErrorKind::InvalidData, "the ONNX model file is damaged");
+        let (mut key, mut value) = (String::new(), String::new());
+        while self.at < end {
+            let tag = self.varint()?;
+            let (field, kind) = (tag >> 3, tag & 7);
+            let len = match kind {
+                0 => {
+                    self.varint()?;
+                    0
+                }
+                1 => 8,
+                2 => self.varint()?,
+                5 => 4,
+                _ => return Err(invalid()),
+            };
+            let stop = self.at.checked_add(len).filter(|stop| *stop <= end);
+            let stop = stop.ok_or_else(invalid)?;
+            match (message, field, message.child(field)) {
+                (_, _, Some(child)) if kind == 2 => self.locations(child, stop, found)?,
+                (Message::ExternalData, 1 | 2, _) if kind == 2 => {
+                    let text = if field == 1 { &mut key } else { &mut value };
+                    text.clear();
+                    self.file.by_ref().take(len).read_to_string(text)?;
+                }
+                _ => {
+                    let len = i64::try_from(len).map_err(|_| invalid())?;
+                    self.file.seek_relative(len)?;
+                }
+            }
+            self.at = stop;
+        }
+        if key == "location" {
+            found.insert(value);
+        }
+        Ok(())
+    }
+
+    fn varint(&mut self) -> io::Result<u64> {
+        let mut value = 0;
+        for shift in (0..64).step_by(7) {
+            let mut byte = [0];
+            self.file.read_exact(&mut byte)?;
+            self.at += 1;
+            value |= u64::from(byte[0] & 127) << shift;
+            if byte[0] < 128 {
+                return Ok(value);
+            }
+        }
+        Err(ErrorKind::InvalidData.into())
+    }
 }
 
 fn hash_of(file: &Path) -> io::Result<Key> {
@@ -319,7 +442,7 @@ mod tests {
             let folder = std::env::temp_dir().join(name);
             let _ = fs::remove_dir_all(&folder);
             fs::create_dir_all(folder.join("model")).unwrap();
-            fs::write(folder.join("model/model.onnx"), "model").unwrap();
+            fs::write(folder.join("model/model.onnx"), "").unwrap();
             fs::write(folder.join("model/model.onnx.data"), "weights").unwrap();
             Self(folder)
         }
@@ -370,6 +493,58 @@ mod tests {
         fs::write(&weights, "WEIGHTS").unwrap();
         file.set_modified(old).unwrap();
         assert_ne!(of(&a, "x"), of(&b, "x"));
+    }
+
+    /// A protobuf field that holds bytes, here fewer than 128.
+    fn field(number: u8, content: &[u8]) -> Vec<u8> {
+        [&[number << 3 | 2, content.len() as u8], content].concat()
+    }
+
+    #[test]
+    fn the_fingerprint_covers_weights_of_any_name_and_folder() {
+        let folder = Folder::new("external");
+        let tensor = |location: &str| {
+            let place = [field(1, b"location"), field(2, location.as_bytes())].concat();
+            // Its dims, inline data, offset and place.
+            let offset = [field(1, b"offset"), field(2, b"4096")].concat();
+            [
+                vec![8, 2],
+                field(9, &[255; 40]),
+                field(13, &offset),
+                field(13, &place),
+            ]
+            .concat()
+        };
+        // One weight is an initializer, the other a node's attribute.
+        let node = field(1, &field(5, &field(5, &tensor("parts/b.bin"))));
+        let graph = [field(5, &tensor("a.onnx")), node].concat();
+        let graph = [&[7 << 3 | 2, graph.len() as u8 | 128, 1], &graph[..]].concat();
+        fs::write(folder.model(), [vec![8, 8], graph].concat()).unwrap();
+        let found = external_data(&folder.model()).unwrap();
+        assert_eq!(found.iter().collect::<Vec<_>>(), ["a.onnx", "parts/b.bin"]);
+
+        let model = folder.0.join("model");
+        fs::create_dir(model.join("parts")).unwrap();
+        let mut seen = vec![fingerprint(&folder.model(), "").unwrap()];
+        for (file, content) in [
+            ("a.onnx", "1"),
+            ("a.onnx", "2"),
+            ("parts/b.bin", "1"),
+            ("parts/b.bin", "2"),
+        ] {
+            fs::write(model.join(file), content).unwrap();
+            let now = fingerprint(&folder.model(), "").unwrap();
+            assert!(!seen.contains(&now), "{file}");
+            seen.push(now);
+        }
+        for unrelated in ["other.onnx", "parts/other.bin"] {
+            fs::write(model.join(unrelated), "another").unwrap();
+            let now = fingerprint(&folder.model(), "").unwrap();
+            assert_eq!(seen.last(), Some(&now), "{unrelated}");
+        }
+        let whole = fs::read(folder.model()).unwrap();
+        fs::write(folder.model(), &whole[..whole.len() - 1]).unwrap();
+        assert!(fingerprint(&folder.model(), "").is_err(), "cut off");
     }
 
     #[test]

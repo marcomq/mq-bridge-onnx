@@ -2,7 +2,7 @@
 name = "mq-bridge-onnx"
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.92"
 license = "MIT OR Apache-2.0"
 description = "Local ONNX inference endpoints for mq-bridge: text embeddings, tabular model scoring, image or tensor models and speech to text"
 repository = "https://github.com/marcomq/mq-bridge-onnx"

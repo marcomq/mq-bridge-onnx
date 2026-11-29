@@ -269,6 +269,13 @@ async fn zeros_need_a_state_and_the_input_shape() {
             "is already answered as 'h'",
         ),
         (
+            json!({
+                "input": { "batch": false, "from": "stateN", "state": "output" },
+                "state": { "batch": false, "state": "stateN" },
+            }),
+            "answered as 'stateN', which is also an output",
+        ),
+        (
             json!({ "input": { "state": "output" }, "state": { "batch": false } }),
             "give it `batch: false` too",
         ),
@@ -277,7 +284,7 @@ async fn zeros_need_a_state_and_the_input_shape() {
             "do not apply",
         ),
     ] {
-        let mut task = stateful_task(json!({}));
+        let mut task = stateful_task(json!({ "outputs": ["output"] }));
         task["inputs"]
             .as_object_mut()
             .unwrap()
