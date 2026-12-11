@@ -1,6 +1,6 @@
 {
   "name": "mq-bridge-onnx",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Local ONNX inference endpoints for mq-bridge: text embeddings and model scoring, shipped as a native plugin",
   "license": "MIT OR Apache-2.0",
   "main": "index.js",
@@ -44,6 +44,6 @@
     "mq-bridge": ">=1.0.1"
   },
   "devDependencies": {
-    "mq-bridge": "1.7.0"
+    "mq-bridge": "2.0.0"
   }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "mq-bridge-onnx"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
@@ -22,7 +22,7 @@ base64 = "0.23"
 hound = { version = "3.5", optional = true }
 # Feature `image`: only the decoders the `onnx` middleware reads; resizing is built in.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
-mq-bridge = { version = "1.0.1", default-features = false }
+mq-bridge = { version = ">=1.0.1, <3", default-features = false }
 # ort has no stable 2.0 and its rc releases break the API, hence the exact pin.
 # `download-binaries` links a prebuilt static ONNX Runtime (sha256-checked, from
 # pyke's CDN; ORT_LIB_LOCATION points at a local build instead). There is none for
@@ -30,7 +30,7 @@ mq-bridge = { version = "1.0.1", default-features = false }
 # Bumping ort can change the ONNX Runtime version: rerun scripts/third_party_notices.sh.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "api-22"] }
 # Feature `asr`: Parakeet TDT speech recognition; adds tokenizers' onig (C), realfft and ndarray.
-parakeet-rs = { version = "0.4.3", default-features = false, features = ["cpu"], optional = true }
+parakeet-rs = { version = "0.5.0", default-features = false, features = ["cpu"], optional = true }
 rubato = { version = "5", optional = true }
 # Derives the configuration schema from the config structs, so the two cannot drift.
 schemars = "1.2"
@@ -46,14 +46,16 @@ tracing = "0.1"
 libc = "0.2"
 
 [dev-dependencies]
-mq-bridge = { version = "1.0.1", default-features = false, features = ["plugin-sdk", "test-utils"] }
+mq-bridge = { version = ">=1.0.1, <3", default-features = false, features = ["plugin-sdk", "test-utils"] }
 tokio = { version = "1.34", features = ["rt-multi-thread", "macros"] }
 
 [features]
 # The plugin export is on by default: it is what the Python and npm packages
 # load. Turn it off (`default-features = false`) when linking this crate
 # directly alongside another plugin, since both would define the same
-# `mq_bridge_plugin_v1` symbol.
+# `mq_bridge_plugin_v1` symbol. Against mq-bridge 2.x that build also needs
+# `compat-2-0` (or its default features) on your own mq-bridge dependency;
+# 1.x has no such feature, so it cannot be set here.
 default = ["plugin", "image", "audio", "asr", "generate"]
 plugin = ["mq-bridge/plugin-sdk"]
 # decode `image` (PNG, JPEG) in the `onnx` middleware.

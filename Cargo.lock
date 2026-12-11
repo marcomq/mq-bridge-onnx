@@ -15,6 +15,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -1011,9 +1012,9 @@ dependencies = [
 
 [[package]]
 name = "mq-bridge"
-version = "1.7.0"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4d511444ef6966d0228e4c3151f841a10d6eebeb2167aa91a9b7cb9477836ea"
+checksum = "f41a1436ab28612c5d2b5654199e0ed69fc8cdc67ff79e864f97a80cb31c5cdd"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1046,7 +1047,7 @@ dependencies = [
 
 [[package]]
 name = "mq-bridge-onnx"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1197,9 +1198,9 @@ dependencies = [
 
 [[package]]
 name = "parakeet-rs"
-version = "0.4.4"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70583860165ab384ca96be333714623f062fba83029957be843208f934262ba1"
+checksum = "d7b670d1b7da5f4b0aa10d636f6d2b6e954da3c5e50071cdd3bbac1e4cbb0a69"
 dependencies = [
  "eyre",
  "hound",
