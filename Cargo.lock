@@ -430,7 +430,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1012,9 +1012,9 @@ dependencies = [
 
 [[package]]
 name = "mq-bridge"
-version = "1.7.1"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "99f869fc89ad4e979999830e5b14ab85a347ac87ae279b79c1ceb0397e6fbb8e"
+checksum = "f41a1436ab28612c5d2b5654199e0ed69fc8cdc67ff79e864f97a80cb31c5cdd"
 dependencies = [
  "anyhow",
  "async-channel",
